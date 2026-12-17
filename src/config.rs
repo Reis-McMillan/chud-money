@@ -131,7 +131,7 @@ impl Config {
         let archive = match non_empty("GCS_BUCKET") {
             Some(spec) => {
                 let (bucket, prefix) = split_bucket(&spec);
-                let after_days = var_or("ARCHIVE_AFTER_DAYS", "7");
+                let after_days = var_or("ARCHIVE_AFTER_DAYS", "4");
                 let after_days: u32 =
                     after_days.parse().with_context(|| format!("ARCHIVE_AFTER_DAYS={after_days:?} is not a number"))?;
                 anyhow::ensure!(after_days >= 1, "ARCHIVE_AFTER_DAYS must be at least 1: today is still being written");

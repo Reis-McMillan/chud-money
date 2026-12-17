@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::{Model, ModelSpec};
 use crate::config::{Config, KalshiEnv};
-use crate::kalshi::stream::{CHANNEL_CF_5HZ, CHANNEL_ORDERBOOK, CHANNEL_TICKER};
+use crate::kalshi::stream::{CHANNEL_CF_5HZ, CHANNEL_ORDERBOOK, CHANNEL_TICKER, CHANNEL_TRADE};
 
 /// Path segments that would collide with fixed routes if used as a tag.
 pub const RESERVED_TAGS: &[&str] = &["add", "auth", "ws"];
@@ -45,8 +45,8 @@ pub struct Market {
     pub series_ticker: String,
     /// CF Benchmarks index the series settles on, e.g. `BRTI`.
     pub index_id: String,
-    /// Coinbase spot product streamed alongside the market (ticker and level2
-    /// book), e.g. `BTC-USD`.
+    /// Coinbase spot product streamed alongside the market (ticker, level2
+    /// book and trades), e.g. `BTC-USD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coinbase_product: Option<String>,
     /// Coinbase perpetual-style future streamed the same way, e.g.
@@ -105,7 +105,7 @@ impl Market {
                 env,
                 rest_base: endpoints.rest.to_string(),
                 ws_url: endpoints.ws.to_string(),
-                channels: vec![CHANNEL_CF_5HZ.to_string(), CHANNEL_ORDERBOOK.to_string(), CHANNEL_TICKER.to_string()],
+                channels: [CHANNEL_CF_5HZ, CHANNEL_ORDERBOOK, CHANNEL_TICKER, CHANNEL_TRADE].map(String::from).to_vec(),
             },
             tag: input.tag,
             series_ticker: input.series_ticker,

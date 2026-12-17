@@ -8,6 +8,9 @@ pub const CHANNEL_ORDERBOOK: &str = "orderbook_delta";
 /// Per-market last price, best yes bid/ask, volume and open interest, sent
 /// whenever any of them changes.
 pub const CHANNEL_TICKER: &str = "ticker";
+/// Every public trade, one frame each. Like `ticker`, a subscription whose
+/// market list is empty receives every market on the exchange.
+pub const CHANNEL_TRADE: &str = "trade";
 
 /// Envelope shared by every server message. Command replies (`subscribed`,
 /// `ok`, `error`) echo the client's `id`; data frames carry `sid` and `seq`.
@@ -21,6 +24,9 @@ pub struct Envelope {
     pub sid: Option<u64>,
     #[serde(default)]
     pub seq: u64,
+    /// When Kalshi queued the frame for sending; not on every channel.
+    #[serde(default)]
+    pub sending_ts_ms: Option<i64>,
     #[serde(default)]
     pub msg: Value,
 }
@@ -72,6 +78,43 @@ pub struct TickerMsg {
     pub ts_ms: Option<i64>,
 }
 
+/// `msg` of a `trade` frame.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TradeMsg {
+    pub trade_id: String,
+    pub market_ticker: String,
+    #[serde(default)]
+    pub yes_price_dollars: Option<String>,
+    #[serde(default)]
+    pub count_fp: Option<String>,
+    /// The outcome the aggressor bought, `yes` or `no`.
+    #[serde(default)]
+    pub taker_outcome_side: Option<String>,
+    /// Older name of `taker_outcome_side`.
+    #[serde(default)]
+    pub taker_side: Option<String>,
+    #[serde(default)]
+    pub is_block_trade: bool,
+    #[serde(default)]
+    pub ts_ms: Option<i64>,
+}
+
+impl TradeMsg {
+    pub fn taker(&self) -> Option<&'static str> {
+        match self.taker_outcome_side.as_deref().or(self.taker_side.as_deref()) {
+            Some("yes") => Some("yes"),
+            Some("no") => Some("no"),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `ticker` is a market of `series`: `KXBTC15M-26DEC161830-30` is one
+/// of `KXBTC15M`.
+pub fn in_series(ticker: &str, series: &str) -> bool {
+    ticker.strip_prefix(series).is_some_and(|rest| rest.starts_with('-'))
+}
+
 /// A decimal-string field as a number; `None` if absent or malformed.
 pub fn decimal(field: &Option<String>) -> Option<f64> {
     field.as_deref().and_then(|s| s.trim().parse().ok())
@@ -112,6 +155,13 @@ where
     I: IntoIterator<Item = &'a String>,
 {
     subscribe_markets(id, CHANNEL_TICKER, tickers)
+}
+
+pub fn subscribe_trades<'a, I>(id: u64, tickers: I) -> String
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    subscribe_markets(id, CHANNEL_TRADE, tickers)
 }
 
 /// Add or remove markets on one existing per-market subscription. Kalshi
@@ -155,6 +205,32 @@ mod tests {
         assert_eq!(decimal(&Some("abc".into())), None);
     }
 
+    /// The example frame of Kalshi's `trade` channel documentation.
+    #[test]
+    fn parses_trade_frame() {
+        let text = r#"{"type":"trade","sending_ts_ms":1669149841123,"sid":11,"seq":2,"msg":{
+            "trade_id":"d91bc706-ee49-470d-82d8-11418bda6fed","market_ticker":"HIGHNY-22DEC23-B53.5",
+            "yes_price_dollars":"0.3600","no_price_dollars":"0.6400","count_fp":"136.00","taker_side":"no",
+            "taker_outcome_side":"no","taker_book_side":"ask","is_block_trade":false,
+            "ts":1669149841,"ts_ms":1669149841000}}"#;
+        let env: Envelope = serde_json::from_str(text).unwrap();
+        assert_eq!((env.typ.as_str(), env.seq, env.sending_ts_ms), ("trade", 2, Some(1_669_149_841_123)));
+        let mut msg: TradeMsg = serde_json::from_value(env.msg).unwrap();
+        assert_eq!((decimal(&msg.yes_price_dollars), decimal(&msg.count_fp)), (Some(0.36), Some(136.0)));
+        assert_eq!((msg.taker(), msg.is_block_trade, msg.ts_ms), (Some("no"), false, Some(1_669_149_841_000)));
+        msg.taker_outcome_side = None;
+        assert_eq!(msg.taker(), Some("no"));
+        msg.taker_side = Some("maybe".into());
+        assert_eq!(msg.taker(), None);
+    }
+
+    #[test]
+    fn series_membership() {
+        assert!(in_series("KXBTC15M-26DEC161830-30", "KXBTC15M"));
+        assert!(!in_series("KXBTC15MX-26DEC161830-30", "KXBTC15M"));
+        assert!(!in_series("KXBTC-26DEC16", "KXBTC15M") && !in_series("KXBTC15M", "KXBTC15M"));
+    }
+
     #[test]
     fn subscribe_and_update_commands() {
         let tickers = vec!["A".to_string(), "B".to_string()];
@@ -165,6 +241,9 @@ mod tests {
         );
         let cmd: Value = serde_json::from_str(&subscribe_orderbook(4, &tickers)).unwrap();
         assert_eq!(cmd["params"]["channels"], json!(["orderbook_delta"]));
+
+        let cmd: Value = serde_json::from_str(&subscribe_trades(4, &tickers)).unwrap();
+        assert_eq!(cmd["params"], json!({ "channels": ["trade"], "market_tickers": ["A", "B"] }));
 
         let cmd: Value = serde_json::from_str(&update_markets_cmd(5, 7, "add_markets", &tickers[1..])).unwrap();
         assert_eq!(cmd["cmd"], "update_subscription");

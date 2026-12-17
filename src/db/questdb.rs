@@ -15,13 +15,21 @@
 //!   the signed change. Replay in `seq` order (it restarts at each snapshot),
 //!   not `ts`: a snapshot carries no upstream time so its `ts` is the receive
 //!   time, which can trail the first deltas' Kalshi `ts_ms` by a few ms.
+//! - `contract_trades_live`: Kalshi's `trade` channel, one row per trade.
+//!   `price` is the yes price and `taker_side` the outcome the aggressor
+//!   bought. Trades made while disconnected, or before a new market is
+//!   noticed, are missing; Kalshi's REST API has them.
 //! - `coinbase_ticker_live`: Coinbase Advanced Trade `ticker` events for the
 //!   market's spot product.
 //! - `coinbase_book_live`: Coinbase `level2` as an event log with the same
 //!   snapshot-then-updates convention; `size` is the absolute resting size
 //!   at the level (`0` removes it).
-//! - `coinbase_perp_ticker_live` / `coinbase_perp_book_live`: the same two
-//!   channels for the market's perpetual-style future (e.g.
+//! - `coinbase_trades_live`: Coinbase `market_trades`, one row per trade.
+//!   `maker_side` is the resting side: on `buy` the aggressor sold. Rows of
+//!   `kind = 'snapshot'` are trades from before the subscription, so their
+//!   `received_at` says nothing about delay.
+//! - `coinbase_perp_ticker_live` / `coinbase_perp_book_live` /
+//!   `coinbase_perp_trades_live`: the same channels for the market's perpetual-style future (e.g.
 //!   `BIP-20DEC30-CDE`), same columns. Sizes are in contracts, not base
 //!   currency.
 //!
@@ -80,12 +88,15 @@ pub struct IndexRow {
 
 pub const CONTRACT_TICKER_TABLE: &str = "contract_ticker_live";
 pub const CONTRACT_BOOK_TABLE: &str = "contract_book_live";
+pub const CONTRACT_TRADES_TABLE: &str = "contract_trades_live";
 pub const COINBASE_TICKER_TABLE: &str = "coinbase_ticker_live";
 pub const COINBASE_BOOK_TABLE: &str = "coinbase_book_live";
+pub const COINBASE_TRADES_TABLE: &str = "coinbase_trades_live";
 pub const COINBASE_PERP_TICKER_TABLE: &str = "coinbase_perp_ticker_live";
 pub const COINBASE_PERP_BOOK_TABLE: &str = "coinbase_perp_book_live";
+pub const COINBASE_PERP_TRADES_TABLE: &str = "coinbase_perp_trades_live";
 
-/// Which Coinbase product of a market a row belongs to, and so which pair of
+/// Which Coinbase product of a market a row belongs to, and so which
 /// tables it goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoinbaseMarket {
@@ -117,6 +128,13 @@ impl CoinbaseMarket {
             CoinbaseMarket::Perp => COINBASE_PERP_BOOK_TABLE,
         }
     }
+
+    pub fn trades_table(self) -> &'static str {
+        match self {
+            CoinbaseMarket::Spot => COINBASE_TRADES_TABLE,
+            CoinbaseMarket::Perp => COINBASE_PERP_TRADES_TABLE,
+        }
+    }
 }
 
 /// A table this API can export row by row, and how its rows are keyed to a
@@ -129,10 +147,13 @@ pub enum DataTable {
     IndexValuesLive,
     ContractTickerLive,
     ContractBookLive,
+    ContractTradesLive,
     CoinbaseTickerLive,
     CoinbaseBookLive,
+    CoinbaseTradesLive,
     CoinbasePerpTickerLive,
     CoinbasePerpBookLive,
+    CoinbasePerpTradesLive,
 }
 
 /// Which `Market` field holds the value a table's rows are keyed by.
@@ -230,16 +251,46 @@ const COINBASE_BOOK_COLUMNS: &[Column] = &[
     col("received_at", ColKind::Timestamp),
     col("ts", ColKind::Timestamp),
 ];
+const CONTRACT_TRADES_COLUMNS: &[Column] = &[
+    col("ticker", ColKind::Text),
+    col("series_ticker", ColKind::Text),
+    col("taker_side", ColKind::Text),
+    col("kind", ColKind::Text),
+    col("source", ColKind::Text),
+    col("trade_id", ColKind::Text),
+    col("price", ColKind::Double),
+    col("size", ColKind::Double),
+    col("seq", ColKind::Long),
+    col("sent_at", ColKind::Timestamp),
+    col("received_at", ColKind::Timestamp),
+    col("ts", ColKind::Timestamp),
+];
+const COINBASE_TRADES_COLUMNS: &[Column] = &[
+    col("product", ColKind::Text),
+    col("maker_side", ColKind::Text),
+    col("kind", ColKind::Text),
+    col("source", ColKind::Text),
+    col("trade_id", ColKind::Long),
+    col("price", ColKind::Double),
+    col("size", ColKind::Double),
+    col("sequence_num", ColKind::Long),
+    col("sent_at", ColKind::Timestamp),
+    col("received_at", ColKind::Timestamp),
+    col("ts", ColKind::Timestamp),
+];
 
 impl DataTable {
-    pub const ALL: [DataTable; 7] = [
+    pub const ALL: [DataTable; 10] = [
         DataTable::IndexValuesLive,
         DataTable::ContractTickerLive,
         DataTable::ContractBookLive,
+        DataTable::ContractTradesLive,
         DataTable::CoinbaseTickerLive,
         DataTable::CoinbaseBookLive,
+        DataTable::CoinbaseTradesLive,
         DataTable::CoinbasePerpTickerLive,
         DataTable::CoinbasePerpBookLive,
+        DataTable::CoinbasePerpTradesLive,
     ];
 
     pub fn name(self) -> &'static str {
@@ -247,10 +298,13 @@ impl DataTable {
             DataTable::IndexValuesLive => INDEX_TABLE,
             DataTable::ContractTickerLive => CONTRACT_TICKER_TABLE,
             DataTable::ContractBookLive => CONTRACT_BOOK_TABLE,
+            DataTable::ContractTradesLive => CONTRACT_TRADES_TABLE,
             DataTable::CoinbaseTickerLive => COINBASE_TICKER_TABLE,
             DataTable::CoinbaseBookLive => COINBASE_BOOK_TABLE,
+            DataTable::CoinbaseTradesLive => COINBASE_TRADES_TABLE,
             DataTable::CoinbasePerpTickerLive => COINBASE_PERP_TICKER_TABLE,
             DataTable::CoinbasePerpBookLive => COINBASE_PERP_BOOK_TABLE,
+            DataTable::CoinbasePerpTradesLive => COINBASE_PERP_TRADES_TABLE,
         }
     }
 
@@ -260,10 +314,13 @@ impl DataTable {
             DataTable::IndexValuesLive => "index-live",
             DataTable::ContractTickerLive => "ticker",
             DataTable::ContractBookLive => "book",
+            DataTable::ContractTradesLive => "trades",
             DataTable::CoinbaseTickerLive => "coinbase-ticker",
             DataTable::CoinbaseBookLive => "coinbase-book",
+            DataTable::CoinbaseTradesLive => "coinbase-trades",
             DataTable::CoinbasePerpTickerLive => "perp-ticker",
             DataTable::CoinbasePerpBookLive => "perp-book",
+            DataTable::CoinbasePerpTradesLive => "perp-trades",
         }
     }
 
@@ -277,9 +334,15 @@ impl DataTable {
     pub fn key_source(self) -> KeySource {
         match self {
             DataTable::IndexValuesLive => KeySource::IndexId,
-            DataTable::ContractTickerLive | DataTable::ContractBookLive => KeySource::SeriesTicker,
-            DataTable::CoinbaseTickerLive | DataTable::CoinbaseBookLive => KeySource::CoinbaseProduct,
-            DataTable::CoinbasePerpTickerLive | DataTable::CoinbasePerpBookLive => KeySource::CoinbasePerpProduct,
+            DataTable::ContractTickerLive | DataTable::ContractBookLive | DataTable::ContractTradesLive => {
+                KeySource::SeriesTicker
+            }
+            DataTable::CoinbaseTickerLive | DataTable::CoinbaseBookLive | DataTable::CoinbaseTradesLive => {
+                KeySource::CoinbaseProduct
+            }
+            DataTable::CoinbasePerpTickerLive | DataTable::CoinbasePerpBookLive | DataTable::CoinbasePerpTradesLive => {
+                KeySource::CoinbasePerpProduct
+            }
         }
     }
 
@@ -300,8 +363,11 @@ impl DataTable {
             DataTable::CoinbaseTickerLive | DataTable::CoinbasePerpTickerLive => Some("price"),
             DataTable::ContractTickerLive
             | DataTable::ContractBookLive
+            | DataTable::ContractTradesLive
             | DataTable::CoinbaseBookLive
-            | DataTable::CoinbasePerpBookLive => None,
+            | DataTable::CoinbaseTradesLive
+            | DataTable::CoinbasePerpBookLive
+            | DataTable::CoinbasePerpTradesLive => None,
         }
     }
 
@@ -312,6 +378,8 @@ impl DataTable {
             DataTable::ContractBookLive => CONTRACT_BOOK_COLUMNS,
             DataTable::CoinbaseTickerLive | DataTable::CoinbasePerpTickerLive => COINBASE_TICKER_COLUMNS,
             DataTable::CoinbaseBookLive | DataTable::CoinbasePerpBookLive => COINBASE_BOOK_COLUMNS,
+            DataTable::ContractTradesLive => CONTRACT_TRADES_COLUMNS,
+            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive => COINBASE_TRADES_COLUMNS,
         }
     }
 
@@ -389,6 +457,38 @@ impl DataTable {
                  ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, product, side, price);",
                 self.name()
             ),
+            DataTable::ContractTradesLive => format!(
+                "CREATE TABLE IF NOT EXISTS {CONTRACT_TRADES_TABLE} (\
+                    ticker SYMBOL CAPACITY 65536 CACHE INDEX, \
+                    series_ticker SYMBOL CAPACITY 256 CACHE, \
+                    taker_side SYMBOL, \
+                    kind SYMBOL, \
+                    source SYMBOL, \
+                    trade_id VARCHAR, \
+                    price DOUBLE, \
+                    size DOUBLE, \
+                    seq LONG, \
+                    sent_at TIMESTAMP, \
+                    received_at TIMESTAMP, \
+                    ts TIMESTAMP\
+                 ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, ticker, trade_id);"
+            ),
+            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive => format!(
+                "CREATE TABLE IF NOT EXISTS {} (\
+                    product SYMBOL CAPACITY 256 CACHE INDEX, \
+                    maker_side SYMBOL, \
+                    kind SYMBOL, \
+                    source SYMBOL, \
+                    trade_id LONG, \
+                    price DOUBLE, \
+                    size DOUBLE, \
+                    sequence_num LONG, \
+                    sent_at TIMESTAMP, \
+                    received_at TIMESTAMP, \
+                    ts TIMESTAMP\
+                 ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, product, trade_id);",
+                self.name()
+            ),
         }
     }
 }
@@ -456,6 +556,29 @@ pub struct ContractBookRow {
     pub source: &'static str,
 }
 
+/// One Kalshi trade.
+#[derive(Debug, Clone)]
+pub struct ContractTradeRow {
+    pub series_ticker: String,
+    pub ticker: String,
+    /// `yes` or `no`: the outcome the aggressor bought.
+    pub taker_side: &'static str,
+    /// Privately negotiated rather than matched against the book.
+    pub block: bool,
+    pub trade_id: String,
+    /// Yes price, in dollars.
+    pub price: f64,
+    /// In contracts.
+    pub size: f64,
+    /// Kalshi's per-subscription sequence number of the frame.
+    pub seq: u64,
+    /// Designated timestamp: when the trade happened.
+    pub ts_ms: i64,
+    pub sent_at_ms: Option<i64>,
+    pub received_at_ms: i64,
+    pub source: &'static str,
+}
+
 /// One Coinbase `ticker` event of one product (e.g. `BTC-USD`).
 #[derive(Debug, Clone)]
 pub struct CoinbaseTickerRow {
@@ -499,6 +622,27 @@ pub struct CoinbaseBookRow {
     pub source: &'static str,
 }
 
+/// One Coinbase trade.
+#[derive(Debug, Clone)]
+pub struct CoinbaseTradeRow {
+    pub market: CoinbaseMarket,
+    pub product: String,
+    /// `buy` or `sell`: the resting order's side, so the aggressor took the other.
+    pub maker_side: &'static str,
+    /// `Snapshot` for trades made before the subscription, else `Update`.
+    pub kind: BookKind,
+    pub trade_id: i64,
+    pub price: f64,
+    pub size: f64,
+    pub sequence_num: u64,
+    /// Designated timestamp: when the trade happened, in ns.
+    pub ts_ns: i64,
+    /// Coinbase's send time for the frame, in ns.
+    pub sent_at_ns: i64,
+    pub received_at_ns: i64,
+    pub source: &'static str,
+}
+
 /// Anything the ILP writer can persist.
 #[derive(Debug, Clone)]
 pub enum Row {
@@ -507,6 +651,8 @@ pub enum Row {
     ContractBook(ContractBookRow),
     CoinbaseTicker(Box<CoinbaseTickerRow>),
     CoinbaseBook(CoinbaseBookRow),
+    ContractTrade(Box<ContractTradeRow>),
+    CoinbaseTrade(Box<CoinbaseTradeRow>),
 }
 
 impl From<IndexRow> for Row {
@@ -536,6 +682,18 @@ impl From<CoinbaseTickerRow> for Row {
 impl From<CoinbaseBookRow> for Row {
     fn from(row: CoinbaseBookRow) -> Self {
         Row::CoinbaseBook(row)
+    }
+}
+
+impl From<ContractTradeRow> for Row {
+    fn from(row: ContractTradeRow) -> Self {
+        Row::ContractTrade(Box::new(row))
+    }
+}
+
+impl From<CoinbaseTradeRow> for Row {
+    fn from(row: CoinbaseTradeRow) -> Self {
+        Row::CoinbaseTrade(Box::new(row))
     }
 }
 
@@ -1008,6 +1166,8 @@ fn push(buf: &mut Buffer, row: &Row) -> questdb::Result<()> {
         Row::ContractBook(row) => push_contract_book(buf, row),
         Row::CoinbaseTicker(row) => push_coinbase_ticker(buf, row),
         Row::CoinbaseBook(row) => push_coinbase_book(buf, row),
+        Row::ContractTrade(row) => push_contract_trade(buf, row),
+        Row::CoinbaseTrade(row) => push_coinbase_trade(buf, row),
     }
 }
 
@@ -1078,6 +1238,40 @@ fn push_coinbase_book(buf: &mut Buffer, row: &CoinbaseBookRow) -> questdb::Resul
         .column_f64("price", row.price)?
         .column_f64("size", row.size)?
         .column_i64("sequence_num", row.sequence_num as i64)?
+        .column_ts("received_at", TimestampMicros::new(row.received_at_ns / 1_000))?;
+    buf.at(TimestampNanos::new(row.ts_ns))
+}
+
+fn push_contract_trade(buf: &mut Buffer, row: &ContractTradeRow) -> questdb::Result<()> {
+    let b = buf
+        .table(CONTRACT_TRADES_TABLE)?
+        .symbol("ticker", row.ticker.as_str())?
+        .symbol("series_ticker", row.series_ticker.as_str())?
+        .symbol("taker_side", row.taker_side)?
+        .symbol("kind", if row.block { "block" } else { "trade" })?
+        .symbol("source", row.source)?
+        .column_str("trade_id", row.trade_id.as_str())?
+        .column_f64("price", row.price)?
+        .column_f64("size", row.size)?
+        .column_i64("seq", row.seq as i64)?
+        .column_ts("received_at", micros(row.received_at_ms))?;
+    if let Some(sent) = row.sent_at_ms {
+        b.column_ts("sent_at", micros(sent))?;
+    }
+    buf.at(TimestampNanos::new(row.ts_ms * 1_000_000))
+}
+
+fn push_coinbase_trade(buf: &mut Buffer, row: &CoinbaseTradeRow) -> questdb::Result<()> {
+    buf.table(row.market.trades_table())?
+        .symbol("product", row.product.as_str())?
+        .symbol("maker_side", row.maker_side)?
+        .symbol("kind", row.kind.as_str())?
+        .symbol("source", row.source)?
+        .column_i64("trade_id", row.trade_id)?
+        .column_f64("price", row.price)?
+        .column_f64("size", row.size)?
+        .column_i64("sequence_num", row.sequence_num as i64)?
+        .column_ts("sent_at", TimestampMicros::new(row.sent_at_ns / 1_000))?
         .column_ts("received_at", TimestampMicros::new(row.received_at_ns / 1_000))?;
     buf.at(TimestampNanos::new(row.ts_ns))
 }
@@ -1315,6 +1509,87 @@ mod tests {
         assert!(stream.try_collect::<Vec<_>>().await.unwrap().is_empty());
     }
 
+    /// Trades against a real QuestDB, like `live_questdb_roundtrip`: two with
+    /// one timestamp stay two, and a trade sent again is stored once.
+    #[tokio::test]
+    #[ignore]
+    async fn live_questdb_trades() {
+        let conninfo = "host=localhost port=8812 user=admin password=quest dbname=qdb".to_string();
+        let db = Questdb::connect("http::addr=localhost:9000;", conninfo).await.unwrap();
+        let ts_ms: i64 = 1_700_000_000_000;
+        let kalshi = |id: &str, sent_at_ms| ContractTradeRow {
+            series_ticker: "ZZTEST".into(),
+            ticker: "ZZTEST-1".into(),
+            taker_side: "no",
+            block: false,
+            trade_id: id.into(),
+            price: 0.36,
+            size: 136.0,
+            seq: 2,
+            ts_ms,
+            sent_at_ms,
+            received_at_ms: ts_ms + 9,
+            source: "test",
+        };
+        let coinbase = |market, trade_id| CoinbaseTradeRow {
+            market,
+            product: "ZZ-TEST".into(),
+            maker_side: "buy",
+            kind: BookKind::Update,
+            trade_id,
+            price: 46_154.5,
+            size: 0.25,
+            sequence_num: 4,
+            ts_ns: ts_ms * 1_000_000 + 118_388_000,
+            sent_at_ns: ts_ms * 1_000_000 + 187_035_510,
+            received_at_ns: ts_ms * 1_000_000 + 220_000_000,
+            source: "test",
+        };
+        for row in [kalshi("a", Some(ts_ms + 3)), kalshi("b", None), kalshi("a", Some(ts_ms + 3))] {
+            db.ilp.send(row.into()).await.unwrap();
+        }
+        for market in [CoinbaseMarket::Spot, CoinbaseMarket::Perp] {
+            for id in [7, 8, 7] {
+                db.ilp.send(coinbase(market, id).into()).await.unwrap();
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let read = async |table, key: &str| -> Vec<Value> {
+            let stream = db.stream_data(table, key.into(), ts_ms * 1_000, (ts_ms + 1_000) * 1_000).await.unwrap();
+            let rows: Vec<DataRow> = stream.try_collect().await.unwrap();
+            let mut rows: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.json).unwrap()).collect();
+            rows.sort_by_key(|r| r.to_string());
+            rows
+        };
+        let (at, sent, got) =
+            ("2023-11-14T22:13:20.000000Z", "2023-11-14T22:13:20.003000Z", "2023-11-14T22:13:20.009000Z");
+        assert_eq!(
+            read(DataTable::ContractTradesLive, "ZZTEST").await,
+            vec![
+                serde_json::json!(["ZZTEST-1", "ZZTEST", "no", "trade", "test", "a", 0.36, 136.0, 2, sent, got, at]),
+                serde_json::json!(["ZZTEST-1", "ZZTEST", "no", "trade", "test", "b", 0.36, 136.0, 2, null, got, at]),
+            ]
+        );
+        for table in [DataTable::CoinbaseTradesLive, DataTable::CoinbasePerpTradesLive] {
+            let row = |id: i64| {
+                serde_json::json!([
+                    "ZZ-TEST",
+                    "buy",
+                    "update",
+                    "test",
+                    id,
+                    46_154.5,
+                    0.25,
+                    4,
+                    "2023-11-14T22:13:20.187035Z",
+                    "2023-11-14T22:13:20.220000Z",
+                    "2023-11-14T22:13:20.118388Z"
+                ])
+            };
+            assert_eq!(read(table, "ZZ-TEST").await, vec![row(7), row(8)]);
+        }
+    }
+
     #[test]
     fn data_table_parses_names_and_aliases() {
         for t in DataTable::ALL {
@@ -1327,6 +1602,8 @@ mod tests {
         assert_eq!(DataTable::parse("perp-book"), Some(DataTable::CoinbasePerpBookLive));
         assert_eq!(DataTable::parse("coinbase_perp_ticker_live"), Some(DataTable::CoinbasePerpTickerLive));
         assert_eq!(DataTable::parse("index_values_live"), Some(DataTable::IndexValuesLive));
+        assert_eq!(DataTable::parse("trades"), Some(DataTable::ContractTradesLive));
+        assert_eq!(DataTable::parse("perp-trades"), Some(DataTable::CoinbasePerpTradesLive));
         assert_eq!(DataTable::parse("orders"), None);
         assert_eq!(DataTable::parse(""), None);
         assert_eq!(DataTable::IndexValuesLive.key_column(), "index_id");

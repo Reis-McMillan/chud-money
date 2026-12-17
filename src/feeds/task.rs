@@ -1,15 +1,18 @@
 //! One feed task: a Kalshi websocket session that streams the market's CF
-//! Benchmarks 5Hz index and the tickers and orderbooks of the series' open
-//! markets.
+//! Benchmarks 5Hz index and the tickers, trades and orderbooks of the series'
+//! open markets.
 //!
 //! Index values are broadcast to proxy subscribers and queued for QuestDB.
-//! Ticker frames are queued for QuestDB. Orderbook frames are broadcast,
+//! Ticker and trade frames are queued for QuestDB. Orderbook frames are broadcast,
 //! applied to the cached books and queued for QuestDB as an event log: the
 //! snapshot Kalshi sends when a market is (re)subscribed, then its deltas. A
 //! gap in the orderbook sequence numbers ends the session, so the reconnect
 //! stores a fresh snapshot rather than a book with a hole in it. The series
-//! rolls every 15 minutes, so open markets are re-polled and both per-market
-//! subscriptions are updated in place. The session reconnects with
+//! rolls every 15 minutes, so open markets are re-polled and the per-market
+//! subscriptions are updated in place. Between one market closing and the next
+//! opening there may be none; the old one then stays subscribed, because
+//! Kalshi sends every market on the exchange to a `ticker` or `trade`
+//! subscription left with an empty list. The session reconnects with
 //! exponential backoff.
 
 use std::collections::{BTreeSet, HashMap};
@@ -26,12 +29,12 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::FeedShared;
-use crate::db::questdb::{BookKind, ContractBookRow, ContractTickerRow, IndexRow, Row};
+use crate::db::questdb::{BookKind, ContractBookRow, ContractTickerRow, ContractTradeRow, IndexRow, Row};
 use crate::kalshi::book::{OrderBook, OrderbookMsg, price_to_dollars, qty_to_contracts};
 use crate::kalshi::client::OpenMarket;
 use crate::kalshi::stream::{
-    CHANNEL_ORDERBOOK, CHANNEL_TICKER, CfValue5Hz, Envelope, Subscribed, TickerMsg, decimal, subscribe_index,
-    subscribe_orderbook, subscribe_ticker, update_markets_cmd,
+    CHANNEL_ORDERBOOK, CHANNEL_TICKER, CHANNEL_TRADE, CfValue5Hz, Envelope, Subscribed, TickerMsg, TradeMsg, decimal,
+    in_series, subscribe_index, subscribe_orderbook, subscribe_ticker, subscribe_trades, update_markets_cmd,
 };
 use crate::state::AppState;
 
@@ -42,6 +45,7 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 const SOURCE_TICKER: &str = "ws_ticker";
+const SOURCE_TRADES: &str = "ws_trade";
 const SOURCE_BOOK: &str = "ws_orderbook";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -51,6 +55,7 @@ enum Sub {
     Index,
     Orderbook,
     Ticker,
+    Trades,
 }
 
 /// Per-session bookkeeping shared between the select loop and `handle_text`.
@@ -60,7 +65,8 @@ struct Session {
     pending: HashMap<u64, Sub>,
     orderbook_sid: Option<u64>,
     ticker_sid: Option<u64>,
-    /// Last `seq` seen per orderbook subscription.
+    trades_sid: Option<u64>,
+    /// Last `seq` seen per orderbook or trade subscription.
     last_seq: HashMap<u64, u64>,
     /// Settlement target per open market, copied onto ticker rows.
     strikes: HashMap<String, Option<f64>>,
@@ -74,7 +80,7 @@ impl Session {
     /// Sids of the per-market subscriptions to update on a rotation; each
     /// takes its own `update_subscription` command.
     fn market_sids(&self) -> Vec<u64> {
-        [self.orderbook_sid, self.ticker_sid].into_iter().flatten().collect()
+        [self.orderbook_sid, self.ticker_sid, self.trades_sid].into_iter().flatten().collect()
     }
 }
 
@@ -111,7 +117,7 @@ async fn send_cmd(ws: &mut Ws, cmd_id: &mut u64, build: impl FnOnce(u64) -> Stri
     Ok(*cmd_id)
 }
 
-/// Subscribe both per-market channels for `open`.
+/// Subscribe the per-market channels for `open`.
 async fn subscribe_markets(
     ws: &mut Ws,
     cmd_id: &mut u64,
@@ -122,6 +128,8 @@ async fn subscribe_markets(
     session.pending.insert(id, Sub::Orderbook);
     let id = send_cmd(ws, cmd_id, |id| subscribe_ticker(id, open)).await?;
     session.pending.insert(id, Sub::Ticker);
+    let id = send_cmd(ws, cmd_id, |id| subscribe_trades(id, open)).await?;
+    session.pending.insert(id, Sub::Trades);
     Ok(())
 }
 
@@ -191,6 +199,10 @@ async fn run_session(state: &AppState, shared: &Arc<FeedShared>) -> Result<()> {
                         continue;
                     }
                 };
+                if markets.is_empty() {
+                    // Between markets: see the module docs.
+                    continue;
+                }
                 session.set_markets(&markets);
                 let open: BTreeSet<String> = markets.iter().map(|m| m.ticker.clone()).collect();
                 // Strikes and times can be filled in after a market first
@@ -204,10 +216,9 @@ async fn run_session(state: &AppState, shared: &Arc<FeedShared>) -> Result<()> {
                 tracing::info!(%tag, added = ?add, removed = ?del, "open markets changed");
                 let sids = session.market_sids();
                 if sids.is_empty() {
-                    if !open.is_empty() {
-                        subscribe_markets(&mut ws, &mut cmd_id, &mut session, &open).await?;
-                    }
+                    subscribe_markets(&mut ws, &mut cmd_id, &mut session, &open).await?;
                 } else {
+                    // Adding first keeps the lists from ever being empty.
                     for sid in sids {
                         if !add.is_empty() {
                             send_cmd(&mut ws, &mut cmd_id, |id| update_markets_cmd(id, sid, "add_markets", &add)).await?;
@@ -297,6 +308,9 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
                     return Ok(());
                 }
             };
+            if !in_series(&msg.market_ticker, &shared.market.series_ticker) {
+                return Ok(());
+            }
             let now_ms = Utc::now().timestamp_millis();
             let row = ContractTickerRow {
                 series_ticker: shared.market.series_ticker.clone(),
@@ -319,6 +333,51 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
             try_queue(state, shared, row.into()).await;
             let mut st = shared.status.write().await;
             st.contract_ticker_msgs += 1;
+            st.last_msg_at = Some(Utc::now());
+        }
+        "trade" => {
+            let now_ms = Utc::now().timestamp_millis();
+            // Unlike a book, the trades after a hole are still good.
+            if let Some(sid) = env.sid
+                && let Some(last) = session.last_seq.insert(sid, env.seq)
+                && env.seq != last + 1
+            {
+                tracing::warn!(%tag, sid, expected = last + 1, got = env.seq, "trade seq gap");
+                shared.status.write().await.trade_gaps += 1;
+            }
+            let msg: TradeMsg = match serde_json::from_value(env.msg) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(%tag, error = %e, %text, "bad trade frame");
+                    return Ok(());
+                }
+            };
+            if !in_series(&msg.market_ticker, &shared.market.series_ticker) {
+                return Ok(());
+            }
+            let (Some(price), Some(size), Some(taker_side)) =
+                (decimal(&msg.yes_price_dollars), decimal(&msg.count_fp), msg.taker())
+            else {
+                tracing::warn!(%tag, %text, "incomplete trade frame");
+                return Ok(());
+            };
+            let row = ContractTradeRow {
+                series_ticker: shared.market.series_ticker.clone(),
+                ticker: msg.market_ticker,
+                taker_side,
+                block: msg.is_block_trade,
+                trade_id: msg.trade_id,
+                price,
+                size,
+                seq: env.seq,
+                ts_ms: msg.ts_ms.unwrap_or(now_ms),
+                sent_at_ms: env.sending_ts_ms,
+                received_at_ms: now_ms,
+                source: SOURCE_TRADES,
+            };
+            try_queue(state, shared, row.into()).await;
+            let mut st = shared.status.write().await;
+            st.trade_msgs += 1;
             st.last_msg_at = Some(Utc::now());
         }
         "orderbook_snapshot" | "orderbook_delta" => {
@@ -395,6 +454,8 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
                         session.orderbook_sid = Some(s.sid);
                     } else if sub == Some(Sub::Ticker) || s.channel == CHANNEL_TICKER {
                         session.ticker_sid = Some(s.sid);
+                    } else if sub == Some(Sub::Trades) || s.channel == CHANNEL_TRADE {
+                        session.trades_sid = Some(s.sid);
                     }
                     tracing::info!(%tag, channel = %s.channel, sid = s.sid, "subscription confirmed");
                 }
