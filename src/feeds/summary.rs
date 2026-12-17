@@ -47,10 +47,13 @@ pub struct QuestdbSummary {
     pub live: TableSummary,
     pub contract_ticker: TableSummary,
     pub contract_book: TableSummary,
+    pub contract_trades: TableSummary,
     pub coinbase_ticker: Option<TableSummary>,
     pub coinbase_book: Option<TableSummary>,
+    pub coinbase_trades: Option<TableSummary>,
     pub coinbase_perp_ticker: Option<TableSummary>,
     pub coinbase_perp_book: Option<TableSummary>,
+    pub coinbase_perp_trades: Option<TableSummary>,
 }
 
 /// The cached summaries plus how fresh they are.
@@ -65,7 +68,7 @@ pub struct SummarySnapshot {
 }
 
 /// The tables and keys that make up a market's summary, in the order
-/// [`QuestdbSummary`] lists them; each coinbase pair only with its product.
+/// [`QuestdbSummary`] lists them; each coinbase group only with its product.
 fn summary_keys(market: &Market) -> Vec<SummaryKey<'_>> {
     let index = market.index_id.as_str();
     let series = market.series_ticker.as_str();
@@ -73,14 +76,17 @@ fn summary_keys(market: &Market) -> Vec<SummaryKey<'_>> {
         SummaryKey { table: DataTable::IndexValuesLive, key: index },
         SummaryKey { table: DataTable::ContractTickerLive, key: series },
         SummaryKey { table: DataTable::ContractBookLive, key: series },
+        SummaryKey { table: DataTable::ContractTradesLive, key: series },
     ];
     if let Some(product) = market.coinbase_product.as_deref() {
         keys.push(SummaryKey { table: DataTable::CoinbaseTickerLive, key: product });
         keys.push(SummaryKey { table: DataTable::CoinbaseBookLive, key: product });
+        keys.push(SummaryKey { table: DataTable::CoinbaseTradesLive, key: product });
     }
     if let Some(perp) = market.coinbase_perp_product.as_deref() {
         keys.push(SummaryKey { table: DataTable::CoinbasePerpTickerLive, key: perp });
         keys.push(SummaryKey { table: DataTable::CoinbasePerpBookLive, key: perp });
+        keys.push(SummaryKey { table: DataTable::CoinbasePerpTradesLive, key: perp });
     }
     keys
 }
@@ -102,10 +108,13 @@ async fn collect(
         live: next(),
         contract_ticker: next(),
         contract_book: next(),
+        contract_trades: next(),
         coinbase_ticker: has_product.then(&mut next),
         coinbase_book: has_product.then(&mut next),
+        coinbase_trades: has_product.then(&mut next),
         coinbase_perp_ticker: has_perp.then(&mut next),
         coinbase_perp_book: has_perp.then(&mut next),
+        coinbase_perp_trades: has_perp.then(&mut next),
     })
 }
 
@@ -156,7 +165,7 @@ fn describe(e: &tokio_postgres::Error) -> String {
 mod tests {
     use super::*;
     use crate::config::KalshiEnv;
-    use crate::db::questdb::{CONTRACT_BOOK_TABLE, CONTRACT_TICKER_TABLE, INDEX_TABLE};
+    use crate::db::questdb::{CONTRACT_BOOK_TABLE, CONTRACT_TICKER_TABLE, CONTRACT_TRADES_TABLE, INDEX_TABLE};
     use crate::model::market::{KalshiInfo, ProxyInfo};
     use serde_json::json;
 
@@ -194,10 +203,13 @@ mod tests {
             live: summary(INDEX_TABLE),
             contract_ticker: summary(CONTRACT_TICKER_TABLE),
             contract_book: summary(CONTRACT_BOOK_TABLE),
+            contract_trades: summary(CONTRACT_TRADES_TABLE),
             coinbase_ticker: None,
             coinbase_book: None,
+            coinbase_trades: None,
             coinbase_perp_ticker: None,
             coinbase_perp_book: None,
+            coinbase_perp_trades: None,
         };
         let v = serde_json::to_value(SummarySnapshot { tables: Some(tables), ..Default::default() }).unwrap();
         let book = &v["tables"]["contract_book"];
@@ -215,42 +227,42 @@ mod tests {
     fn coinbase_keys_only_when_the_market_names_a_product() {
         let without = market(None, None);
         let keys = summary_keys(&without);
-        assert_eq!(keys.len(), 3);
+        assert_eq!(keys.len(), 4);
         assert!(keys.iter().all(|k| k.key == "BRTI" || k.key == "KXBTC15M"));
         assert_eq!((keys[0].table.name(), keys[0].table.key_column()), ("index_values_live", "index_id"));
         assert_eq!((keys[2].table.name(), keys[2].table.key_column()), ("contract_book_live", "series_ticker"));
 
         let with = market(Some("BTC-USD"), None);
         let keys = summary_keys(&with);
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 7);
         assert_eq!(
-            (keys[3].table, keys[3].table.key_column(), keys[3].key),
+            (keys[4].table, keys[4].table.key_column(), keys[4].key),
             (DataTable::CoinbaseTickerLive, "product", "BTC-USD")
         );
         assert_eq!(
-            (keys[4].table, keys[4].table.key_column(), keys[4].key),
+            (keys[5].table, keys[5].table.key_column(), keys[5].key),
             (DataTable::CoinbaseBookLive, "product", "BTC-USD")
         );
     }
 
     #[test]
-    fn perp_keys_follow_the_spot_pair() {
+    fn perp_keys_follow_the_spot_keys() {
         let both = market(Some("BTC-USD"), Some("BIP-20DEC30-CDE"));
         let keys = summary_keys(&both);
-        assert_eq!(keys.len(), 7);
-        assert_eq!((keys[4].table, keys[4].key), (DataTable::CoinbaseBookLive, "BTC-USD"));
+        assert_eq!(keys.len(), 10);
+        assert_eq!((keys[5].table, keys[5].key), (DataTable::CoinbaseBookLive, "BTC-USD"));
         assert_eq!(
-            (keys[5].table, keys[5].table.key_column(), keys[5].key),
+            (keys[7].table, keys[7].table.key_column(), keys[7].key),
             (DataTable::CoinbasePerpTickerLive, "product", "BIP-20DEC30-CDE")
         );
-        assert_eq!((keys[6].table, keys[6].key), (DataTable::CoinbasePerpBookLive, "BIP-20DEC30-CDE"));
+        assert_eq!((keys[8].table, keys[8].key), (DataTable::CoinbasePerpBookLive, "BIP-20DEC30-CDE"));
 
         let perp_only = market(None, Some("BIP-20DEC30-CDE"));
         let keys = summary_keys(&perp_only);
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 7);
         assert_eq!(
-            (keys[3].table, keys[4].table),
-            (DataTable::CoinbasePerpTickerLive, DataTable::CoinbasePerpBookLive)
+            (keys[4].table, keys[5].table, keys[6].table),
+            (DataTable::CoinbasePerpTickerLive, DataTable::CoinbasePerpBookLive, DataTable::CoinbasePerpTradesLive)
         );
     }
 }

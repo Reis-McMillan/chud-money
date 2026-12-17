@@ -1,8 +1,8 @@
 //! Wire types for the Coinbase Advanced Trade market-data websocket.
 //!
 //! One `subscribe` message per channel, sent within five seconds of
-//! connecting or the server drops the connection. `ticker` and `level2` are
-//! public; a JWT (see `auth::Auth::ws_bearer`) is optional but recommended.
+//! connecting or the server drops the connection. `ticker`, `level2` and
+//! `market_trades` are public; a JWT (see `auth::Auth::ws_bearer`) is optional but recommended.
 //! Every server frame is an envelope with a per-connection `sequence_num`.
 
 use chrono::DateTime;
@@ -19,6 +19,10 @@ pub const CHANNEL_TICKER: &str = "ticker";
 pub const CHANNEL_LEVEL2: &str = "level2";
 /// `level2` frames arrive under this channel name.
 pub const CHANNEL_L2_DATA: &str = "l2_data";
+/// Every public trade, in batches Coinbase collects for up to 250 ms: each
+/// trade keeps its own execution time, but reaches us that much later. The
+/// snapshot on subscribe is the last 100 trades, newest first.
+pub const CHANNEL_MARKET_TRADES: &str = "market_trades";
 /// Replies to subscribe / unsubscribe.
 pub const CHANNEL_SUBSCRIPTIONS: &str = "subscriptions";
 
@@ -103,6 +107,28 @@ pub struct L2Update {
     pub new_quantity: String,
 }
 
+/// One `events[]` entry of a `market_trades` frame.
+#[derive(Debug, Deserialize)]
+pub struct TradesEvent {
+    #[serde(rename = "type", default)]
+    pub typ: String,
+    #[serde(default)]
+    pub trades: Vec<Trade>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Trade {
+    pub product_id: String,
+    /// A decimal integer.
+    pub trade_id: String,
+    pub price: String,
+    pub size: String,
+    /// The maker's side, `BUY` or `SELL`: on `BUY` the aggressor sold.
+    pub side: String,
+    /// Execution time, RFC 3339 with microseconds.
+    pub time: String,
+}
+
 /// A decimal-string field as a number; `None` if absent or malformed.
 pub fn decimal(field: &Option<String>) -> Option<f64> {
     field.as_deref().and_then(|s| s.trim().parse().ok())
@@ -165,6 +191,20 @@ mod tests {
             serde_json::from_str(r#"{"channel":"heartbeats","timestamp":"2024-01-15T10:30:45Z","sequence_num":3,"events":[{"current_time":"x","heartbeat_counter":1}]}"#)
                 .unwrap();
         assert_eq!(env.channel, CHANNEL_HEARTBEATS);
+    }
+
+    /// Captured from `BTC-USD`.
+    #[test]
+    fn parses_market_trades_frame() {
+        let text = r#"{"channel":"market_trades","timestamp":"2026-12-17T17:21:52.18703551Z","sequence_num":4,
+            "events":[{"type":"update","trades":[{"product_id":"BTC-USD","trade_id":"1191488083","price":"46154.5",
+            "size":"0.00002654","time":"2026-12-17T17:21:52.118388Z","side":"BUY"}]}]}"#;
+        let env: Envelope = serde_json::from_str(text).unwrap();
+        assert_eq!(env.channel, CHANNEL_MARKET_TRADES);
+        let event: TradesEvent = serde_json::from_value(env.events[0].clone()).unwrap();
+        let t = &event.trades[0];
+        assert_eq!((event.typ.as_str(), t.trade_id.as_str(), t.side.as_str()), ("update", "1191488083", "BUY"));
+        assert_eq!(rfc3339_nanos(&t.time), Some(1_797_528_112_118_388_000));
     }
 
     /// Perpetual-style futures stream on the same socket in the spot shape;

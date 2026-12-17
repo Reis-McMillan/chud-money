@@ -4,8 +4,9 @@
 //! for the market's key (`index_id`, `series_ticker`, `coinbase_product` or
 //! `coinbase_perp_product`, depending on the table) with `ts` in
 //! `[start, end)`, oldest first. `table` is a QuestDB table name or its alias
-//! (`index-live`, `ticker`, `book`, `coinbase-ticker`, `coinbase-book`,
-//! `perp-ticker`, `perp-book`); `start`
+//! (`index-live`, `ticker`, `book`, `trades`, `coinbase-ticker`,
+//! `coinbase-book`, `coinbase-trades`, `perp-ticker`, `perp-book`,
+//! `perp-trades`); `start`
 //! and `end` are RFC3339 and default to the table's first and last row.
 //!
 //! Events, each with a JSON body:

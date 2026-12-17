@@ -42,6 +42,10 @@ pub struct FeedStatus {
     /// Kalshi per-market `ticker` frames.
     pub contract_ticker_msgs: u64,
     pub orderbook_msgs: u64,
+    /// Kalshi `trade` frames.
+    pub trade_msgs: u64,
+    /// Holes in the `trade` sequence numbers: trades Kalshi sent and we never got.
+    pub trade_gaps: u64,
     /// Rows not written because the QuestDB queue was full.
     pub dropped_rows: u64,
     pub last_error: Option<String>,
@@ -68,6 +72,8 @@ pub struct CoinbaseFeedStatus {
     pub reconnects: u32,
     pub ticker_msgs: u64,
     pub book_msgs: u64,
+    /// Trades stored, not frames: one frame holds many.
+    pub trades: u64,
     pub dropped_rows: u64,
     pub last_price: Option<f64>,
     pub last_msg_at: Option<DateTime<Utc>>,

@@ -1,5 +1,5 @@
 //! The Coinbase half of a market's feed: an Advanced Trade websocket session
-//! streaming one product's `ticker` and `level2` channels into QuestDB. A
+//! streaming one product's `ticker`, `level2` and `market_trades` channels into QuestDB. A
 //! market runs one session for its spot product and another for its
 //! perpetual-style future; both speak the same wire format and differ only in
 //! the tables they write (see [`CoinbaseMarket`]) and the status they update.
@@ -9,12 +9,17 @@
 //! the connection's `sequence_num` ends the session so the reconnect stores
 //! a fresh snapshot.
 //!
+//! A subscription also starts with the last 100 trades, which fill the hole a
+//! reconnect leaves; those already stored are skipped, so their arrival times
+//! stay as first seen.
+//!
 //! For proxy clients the session also keeps the book in memory and
 //! publishes its top levels on `FeedShared::coinbase_book_tx` at most every
 //! `PUBLISH_INTERVAL`, and sends the last price of every ticker frame on
 //! `FeedShared::ticker_tx` next to the BRTI frames. Subscriptions carry a JWT when a CDP key is configured
 //! and go out unauthenticated otherwise. Reconnects back off exponentially.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,10 +34,10 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use super::{CoinbaseFeedStatus, FeedShared};
 use crate::coinbase::book::{CoinbaseBook, TOP_DEPTH};
 use crate::coinbase::stream::{
-    CHANNEL_HEARTBEATS, CHANNEL_L2_DATA, CHANNEL_LEVEL2, CHANNEL_SUBSCRIPTIONS, CHANNEL_TICKER, Envelope, L2Event,
-    TickerEvent, WS_URL, decimal, rfc3339_nanos, subscribe_cmd,
+    CHANNEL_HEARTBEATS, CHANNEL_L2_DATA, CHANNEL_LEVEL2, CHANNEL_MARKET_TRADES, CHANNEL_SUBSCRIPTIONS, CHANNEL_TICKER,
+    Envelope, L2Event, TickerEvent, Trade, TradesEvent, WS_URL, decimal, rfc3339_nanos, subscribe_cmd,
 };
-use crate::db::questdb::{BookKind, CoinbaseBookRow, CoinbaseMarket, CoinbaseTickerRow, Row};
+use crate::db::questdb::{BookKind, CoinbaseBookRow, CoinbaseMarket, CoinbaseTickerRow, CoinbaseTradeRow, Row};
 use crate::state::AppState;
 
 const PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -46,6 +51,9 @@ pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(125);
 
 const SOURCE_TICKER: &str = "ws_ticker";
 const SOURCE_BOOK: &str = "ws_level2";
+const SOURCE_TRADES: &str = "ws_market_trades";
+/// Trade ids remembered across reconnects; more than a snapshot holds.
+const RECENT_TRADES: usize = 256;
 
 /// What one session streams and where it reports.
 struct Session<'a> {
@@ -71,9 +79,10 @@ pub async fn run_coinbase_feed(state: AppState, shared: Arc<FeedShared>, product
     let session = Session { state: &state, shared: &shared, product: &product, market };
     let tag = session.tag();
     let mut backoff = BACKOFF_MIN;
+    let mut recent = VecDeque::with_capacity(RECENT_TRADES);
     loop {
         let started = Instant::now();
-        let outcome = run_session(&session).await;
+        let outcome = run_session(&session, &mut recent).await;
         // The book is no longer maintained; do not replay it to new clients.
         shared.coinbase_tops.write().await.remove(&market);
         session
@@ -99,14 +108,14 @@ pub async fn run_coinbase_feed(state: AppState, shared: Arc<FeedShared>, product
     }
 }
 
-async fn run_session(session: &Session<'_>) -> Result<()> {
+async fn run_session(session: &Session<'_>, recent: &mut VecDeque<i64>) -> Result<()> {
     let Session { state, product, market, .. } = *session;
     let tag = session.tag();
     let (mut ws, _) = connect_async(WS_URL).await.context("coinbase websocket handshake failed")?;
     tracing::info!(%tag, %product, ?market, url = WS_URL, "coinbase feed connected");
 
     // Coinbase drops a connection that has not subscribed within 5 seconds.
-    for channel in [CHANNEL_HEARTBEATS, CHANNEL_TICKER, CHANNEL_LEVEL2] {
+    for channel in [CHANNEL_HEARTBEATS, CHANNEL_TICKER, CHANNEL_LEVEL2, CHANNEL_MARKET_TRADES] {
         let jwt = match &state.coinbase_auth {
             Some(auth) => Some(auth.ws_bearer().context("signing coinbase subscribe")?),
             None => None,
@@ -136,7 +145,7 @@ async fn run_session(session: &Session<'_>) -> Result<()> {
                 let Some(frame) = frame else { return Ok(()) };
                 stale.as_mut().reset(Instant::now() + STALE_AFTER);
                 match frame.context("coinbase websocket read failed")? {
-                    Message::Text(text) => handle_text(session, text.as_str(), &mut local).await?,
+                    Message::Text(text) => handle_text(session, text.as_str(), &mut local, recent).await?,
                     Message::Close(reason) => {
                         tracing::info!(%tag, %product, ?market, ?reason, "coinbase websocket closed by server");
                         return Ok(());
@@ -181,6 +190,47 @@ fn ticker_frame(market: CoinbaseMarket, product: &str, price: f64, ts_ms: i64) -
     .to_string()
 }
 
+/// The row for one trade, or `None` if a field does not parse.
+fn trade_row(
+    market: CoinbaseMarket,
+    t: Trade,
+    kind: BookKind,
+    seq: u64,
+    sent_ns: i64,
+    now_ns: i64,
+) -> Option<CoinbaseTradeRow> {
+    Some(CoinbaseTradeRow {
+        market,
+        maker_side: match t.side.as_str() {
+            "BUY" => "buy",
+            "SELL" => "sell",
+            _ => return None,
+        },
+        kind,
+        trade_id: t.trade_id.parse().ok()?,
+        price: t.price.trim().parse().ok()?,
+        size: t.size.trim().parse().ok()?,
+        sequence_num: seq,
+        ts_ns: rfc3339_nanos(&t.time)?,
+        sent_at_ns: sent_ns,
+        received_at_ns: now_ns,
+        source: SOURCE_TRADES,
+        product: t.product_id,
+    })
+}
+
+/// Records `id` as stored; false if it already was.
+fn first_seen(recent: &mut VecDeque<i64>, id: i64) -> bool {
+    if recent.contains(&id) {
+        return false;
+    }
+    if recent.len() == RECENT_TRADES {
+        recent.pop_front();
+    }
+    recent.push_back(id);
+    true
+}
+
 /// Queue a live row without waiting; a full queue drops it and is counted.
 async fn try_queue(session: &Session<'_>, row: Row) {
     match session.state.questdb.ilp.try_send(row) {
@@ -195,7 +245,7 @@ async fn try_queue(session: &Session<'_>, row: Row) {
     }
 }
 
-async fn handle_text(session: &Session<'_>, text: &str, local: &mut Local) -> Result<()> {
+async fn handle_text(session: &Session<'_>, text: &str, local: &mut Local, recent: &mut VecDeque<i64>) -> Result<()> {
     let Session { state, product, market, .. } = *session;
     let tag = session.tag();
     let env: Envelope = match serde_json::from_str(text) {
@@ -335,6 +385,36 @@ async fn handle_text(session: &Session<'_>, text: &str, local: &mut Local) -> Re
                 })
                 .await;
         }
+        c if c == CHANNEL_MARKET_TRADES => {
+            let mut stored = 0;
+            for event in env.events {
+                let event: TradesEvent = match serde_json::from_value(event) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!(%tag, error = %e, %text, "bad coinbase trades event");
+                        continue;
+                    }
+                };
+                let kind = if event.typ == "snapshot" { BookKind::Snapshot } else { BookKind::Update };
+                // Newest first on the wire.
+                for t in event.trades.into_iter().rev().filter(|t| t.product_id == product) {
+                    let Some(row) = trade_row(market, t, kind, env.sequence_num, sent_ns, now_ns) else {
+                        tracing::warn!(%tag, %text, "bad coinbase trade");
+                        continue;
+                    };
+                    if first_seen(recent, row.trade_id) {
+                        try_queue(session, row.into()).await;
+                        stored += 1;
+                    }
+                }
+            }
+            session
+                .with_status(|cb| {
+                    cb.trades += stored;
+                    cb.last_msg_at = Some(now);
+                })
+                .await;
+        }
         c if c == CHANNEL_HEARTBEATS => session.with_status(|cb| cb.last_msg_at = Some(now)).await,
         c if c == CHANNEL_SUBSCRIPTIONS => {
             tracing::info!(%tag, %product, ?market, %text, "coinbase subscriptions")
@@ -348,6 +428,32 @@ async fn handle_text(session: &Session<'_>, text: &str, local: &mut Local) -> Re
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn trade_rows() {
+        let trade = |side: &str, id: &str| Trade {
+            product_id: "BIP-20DEC30-CDE".into(),
+            trade_id: id.into(),
+            price: "46155".into(),
+            size: "13".into(),
+            side: side.into(),
+            time: "2026-12-17T17:21:57.13036Z".into(),
+        };
+        let row = trade_row(CoinbaseMarket::Perp, trade("BUY", "152549731571"), BookKind::Update, 9, 2, 3).unwrap();
+        assert_eq!((row.maker_side, row.trade_id, row.price, row.size), ("buy", 152_549_731_571, 46_155.0, 13.0));
+        assert_eq!((row.ts_ns, row.sent_at_ns, row.received_at_ns), (1_797_528_117_130_360_000, 2, 3));
+        assert!(trade_row(CoinbaseMarket::Perp, trade("", "1"), BookKind::Update, 9, 2, 3).is_none());
+        assert!(trade_row(CoinbaseMarket::Perp, trade("SELL", "x"), BookKind::Update, 9, 2, 3).is_none());
+    }
+
+    #[test]
+    fn a_reconnect_snapshot_does_not_repeat_trades() {
+        let mut recent = VecDeque::new();
+        assert!((0..300).all(|id| first_seen(&mut recent, id)));
+        assert_eq!(recent.len(), RECENT_TRADES);
+        // A snapshot of the last 100, two of them new.
+        assert_eq!((202..302).filter(|&id| first_seen(&mut recent, id)).collect::<Vec<_>>(), vec![300, 301]);
+    }
 
     #[test]
     fn ticker_frame_encoding() {
