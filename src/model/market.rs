@@ -20,6 +20,14 @@ pub const COINBASE_PRODUCT_PATTERN: &str = "^[A-Z0-9]+-[A-Z0-9]+$";
 /// `BIP-20DEC30-CDE` (US) or `BTC-PERP-INTX` (international).
 pub const COINBASE_PERP_PRODUCT_PATTERN: &str = "^[A-Z0-9]+-[A-Z0-9]+-[A-Z0-9]+$";
 
+/// Binance spot symbols are base and quote run together, e.g. `BTCUSDT`.
+pub const BINANCE_SYMBOL_PATTERN: &str = "^[A-Z0-9]+$";
+
+/// `BINANCE_SYMBOL_PATTERN`, for values that never pass through the schema.
+pub fn valid_binance_symbol(symbol: &str) -> bool {
+    product_parts(symbol) == Some(1)
+}
+
 /// `COINBASE_PRODUCT_PATTERN`, for values that never pass through the schema.
 pub fn valid_coinbase_product(product: &str) -> bool {
     product_parts(product) == Some(2)
@@ -53,6 +61,10 @@ pub struct Market {
     /// `BIP-20DEC30-CDE`. Book sizes are in contracts, not base currency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coinbase_perp_product: Option<String>,
+    /// Binance spot symbol whose public book ticker, depth and trades are
+    /// recorded alongside the market, e.g. `BTCUSDT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binance_symbol: Option<String>,
     pub title: String,
     pub kalshi: KalshiInfo,
     pub proxy: ProxyInfo,
@@ -85,6 +97,8 @@ pub struct AddMarket {
     #[serde(default)]
     pub coinbase_perp_product: Option<String>,
     #[serde(default)]
+    pub binance_symbol: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub kalshi_env: Option<KalshiEnv>,
@@ -112,6 +126,7 @@ impl Market {
             index_id: input.index_id,
             coinbase_product: input.coinbase_product,
             coinbase_perp_product: input.coinbase_perp_product,
+            binance_symbol: input.binance_symbol,
             created_at: Utc::now().to_rfc3339(),
         }
     }
@@ -137,6 +152,7 @@ pub static MARKET_SPEC: LazyLock<ModelSpec> = LazyLock::new(|| {
                 "index_id": { "type": "string", "pattern": "^[A-Z0-9_]+$" },
                 "coinbase_product": { "type": "string", "pattern": COINBASE_PRODUCT_PATTERN },
                 "coinbase_perp_product": { "type": "string", "pattern": COINBASE_PERP_PRODUCT_PATTERN },
+                "binance_symbol": { "type": "string", "pattern": BINANCE_SYMBOL_PATTERN },
                 "title": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "kalshi": {
                     "type": "object",
@@ -200,6 +216,7 @@ mod tests {
             index_id: "BRTI".into(),
             coinbase_product: None,
             coinbase_perp_product: None,
+            binance_symbol: None,
             title: None,
             kalshi_env: None,
         }
@@ -254,6 +271,26 @@ mod tests {
         // A spot id is not a perp id.
         let mut input = add("btc-15m");
         input.coinbase_perp_product = Some("BTC-USD".into());
+        let v = serde_json::to_value(Market::from_add(input, &test_config())).unwrap();
+        assert!(MARKET_SPEC.validate(&v).is_err());
+    }
+
+    #[test]
+    fn binance_symbol_is_optional_and_validated() {
+        let mut input = add("btc-15m");
+        input.binance_symbol = Some("BTCUSDT".into());
+        let v = serde_json::to_value(Market::from_add(input, &test_config())).unwrap();
+        MARKET_SPEC.validate(&v).unwrap();
+        assert_eq!(v["binance_symbol"], "BTCUSDT");
+
+        let v = serde_json::to_value(Market::from_add(add("btc-15m"), &test_config())).unwrap();
+        assert!(v.get("binance_symbol").is_none());
+
+        assert!(valid_binance_symbol("BTCUSDT") && valid_binance_symbol("1000SATSUSDT"));
+        assert!(!valid_binance_symbol("BTC-USD") && !valid_binance_symbol("btcusdt") && !valid_binance_symbol(""));
+
+        let mut input = add("btc-15m");
+        input.binance_symbol = Some("BTC-USDT".into());
         let v = serde_json::to_value(Market::from_add(input, &test_config())).unwrap();
         assert!(MARKET_SPEC.validate(&v).is_err());
     }

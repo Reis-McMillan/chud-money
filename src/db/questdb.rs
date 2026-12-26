@@ -32,6 +32,13 @@
 //!   `coinbase_perp_trades_live`: the same channels for the market's perpetual-style future (e.g.
 //!   `BIP-20DEC30-CDE`), same columns. Sizes are in contracts, not base
 //!   currency.
+//! - `binance_ticker_live` / `binance_book_live` / `binance_trades_live`:
+//!   Binance spot `bookTicker`, depth and `trade` streams of the market's
+//!   `binance_symbol`, from Binance's public market-data host. The book has
+//!   the Coinbase convention (absolute sizes, snapshot then updates) but only
+//!   the levels near the mid; see `feeds::binance`. `bookTicker` carries no
+//!   exchange time, so the ticker's `ts` is the receive time. The trades'
+//!   `maker_side` is `bid` or `offer`.
 //!
 //! `ts` is the upstream timestamp and `received_at` when this process (or,
 //! for Coinbase level2, Coinbase's gateway) saw the frame. Prices are in
@@ -95,6 +102,9 @@ pub const COINBASE_TRADES_TABLE: &str = "coinbase_trades_live";
 pub const COINBASE_PERP_TICKER_TABLE: &str = "coinbase_perp_ticker_live";
 pub const COINBASE_PERP_BOOK_TABLE: &str = "coinbase_perp_book_live";
 pub const COINBASE_PERP_TRADES_TABLE: &str = "coinbase_perp_trades_live";
+pub const BINANCE_TICKER_TABLE: &str = "binance_ticker_live";
+pub const BINANCE_BOOK_TABLE: &str = "binance_book_live";
+pub const BINANCE_TRADES_TABLE: &str = "binance_trades_live";
 
 /// Which Coinbase product of a market a row belongs to, and so which
 /// tables it goes to.
@@ -154,6 +164,9 @@ pub enum DataTable {
     CoinbasePerpTickerLive,
     CoinbasePerpBookLive,
     CoinbasePerpTradesLive,
+    BinanceTickerLive,
+    BinanceBookLive,
+    BinanceTradesLive,
 }
 
 /// Which `Market` field holds the value a table's rows are keyed by.
@@ -163,6 +176,7 @@ pub enum KeySource {
     SeriesTicker,
     CoinbaseProduct,
     CoinbasePerpProduct,
+    BinanceSymbol,
 }
 
 /// How a column's text value from the simple query protocol becomes JSON.
@@ -251,6 +265,17 @@ const COINBASE_BOOK_COLUMNS: &[Column] = &[
     col("received_at", ColKind::Timestamp),
     col("ts", ColKind::Timestamp),
 ];
+const BINANCE_TICKER_COLUMNS: &[Column] = &[
+    col("product", ColKind::Text),
+    col("source", ColKind::Text),
+    col("best_bid", ColKind::Double),
+    col("best_ask", ColKind::Double),
+    col("best_bid_qty", ColKind::Double),
+    col("best_ask_qty", ColKind::Double),
+    col("update_id", ColKind::Long),
+    col("received_at", ColKind::Timestamp),
+    col("ts", ColKind::Timestamp),
+];
 const CONTRACT_TRADES_COLUMNS: &[Column] = &[
     col("ticker", ColKind::Text),
     col("series_ticker", ColKind::Text),
@@ -280,7 +305,7 @@ const COINBASE_TRADES_COLUMNS: &[Column] = &[
 ];
 
 impl DataTable {
-    pub const ALL: [DataTable; 10] = [
+    pub const ALL: [DataTable; 13] = [
         DataTable::IndexValuesLive,
         DataTable::ContractTickerLive,
         DataTable::ContractBookLive,
@@ -291,6 +316,9 @@ impl DataTable {
         DataTable::CoinbasePerpTickerLive,
         DataTable::CoinbasePerpBookLive,
         DataTable::CoinbasePerpTradesLive,
+        DataTable::BinanceTickerLive,
+        DataTable::BinanceBookLive,
+        DataTable::BinanceTradesLive,
     ];
 
     pub fn name(self) -> &'static str {
@@ -305,6 +333,9 @@ impl DataTable {
             DataTable::CoinbasePerpTickerLive => COINBASE_PERP_TICKER_TABLE,
             DataTable::CoinbasePerpBookLive => COINBASE_PERP_BOOK_TABLE,
             DataTable::CoinbasePerpTradesLive => COINBASE_PERP_TRADES_TABLE,
+            DataTable::BinanceTickerLive => BINANCE_TICKER_TABLE,
+            DataTable::BinanceBookLive => BINANCE_BOOK_TABLE,
+            DataTable::BinanceTradesLive => BINANCE_TRADES_TABLE,
         }
     }
 
@@ -321,6 +352,9 @@ impl DataTable {
             DataTable::CoinbasePerpTickerLive => "perp-ticker",
             DataTable::CoinbasePerpBookLive => "perp-book",
             DataTable::CoinbasePerpTradesLive => "perp-trades",
+            DataTable::BinanceTickerLive => "binance-ticker",
+            DataTable::BinanceBookLive => "binance-book",
+            DataTable::BinanceTradesLive => "binance-trades",
         }
     }
 
@@ -343,6 +377,9 @@ impl DataTable {
             DataTable::CoinbasePerpTickerLive | DataTable::CoinbasePerpBookLive | DataTable::CoinbasePerpTradesLive => {
                 KeySource::CoinbasePerpProduct
             }
+            DataTable::BinanceTickerLive | DataTable::BinanceBookLive | DataTable::BinanceTradesLive => {
+                KeySource::BinanceSymbol
+            }
         }
     }
 
@@ -351,7 +388,7 @@ impl DataTable {
         match self.key_source() {
             KeySource::IndexId => "index_id",
             KeySource::SeriesTicker => "series_ticker",
-            KeySource::CoinbaseProduct | KeySource::CoinbasePerpProduct => "product",
+            KeySource::CoinbaseProduct | KeySource::CoinbasePerpProduct | KeySource::BinanceSymbol => "product",
         }
     }
 
@@ -367,7 +404,10 @@ impl DataTable {
             | DataTable::CoinbaseBookLive
             | DataTable::CoinbaseTradesLive
             | DataTable::CoinbasePerpBookLive
-            | DataTable::CoinbasePerpTradesLive => None,
+            | DataTable::CoinbasePerpTradesLive
+            | DataTable::BinanceTickerLive
+            | DataTable::BinanceBookLive
+            | DataTable::BinanceTradesLive => None,
         }
     }
 
@@ -377,9 +417,14 @@ impl DataTable {
             DataTable::ContractTickerLive => CONTRACT_TICKER_COLUMNS,
             DataTable::ContractBookLive => CONTRACT_BOOK_COLUMNS,
             DataTable::CoinbaseTickerLive | DataTable::CoinbasePerpTickerLive => COINBASE_TICKER_COLUMNS,
-            DataTable::CoinbaseBookLive | DataTable::CoinbasePerpBookLive => COINBASE_BOOK_COLUMNS,
+            DataTable::CoinbaseBookLive | DataTable::CoinbasePerpBookLive | DataTable::BinanceBookLive => {
+                COINBASE_BOOK_COLUMNS
+            }
             DataTable::ContractTradesLive => CONTRACT_TRADES_COLUMNS,
-            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive => COINBASE_TRADES_COLUMNS,
+            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive | DataTable::BinanceTradesLive => {
+                COINBASE_TRADES_COLUMNS
+            }
+            DataTable::BinanceTickerLive => BINANCE_TICKER_COLUMNS,
         }
     }
 
@@ -443,7 +488,18 @@ impl DataTable {
                  ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, product);",
                 self.name()
             ),
-            DataTable::CoinbaseBookLive | DataTable::CoinbasePerpBookLive => format!(
+            DataTable::BinanceTickerLive => format!(
+                "CREATE TABLE IF NOT EXISTS {BINANCE_TICKER_TABLE} (\
+                    product SYMBOL CAPACITY 256 CACHE INDEX, \
+                    source SYMBOL, \
+                    best_bid DOUBLE, best_ask DOUBLE, \
+                    best_bid_qty DOUBLE, best_ask_qty DOUBLE, \
+                    update_id LONG, \
+                    received_at TIMESTAMP, \
+                    ts TIMESTAMP\
+                 ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, product, update_id);"
+            ),
+            DataTable::CoinbaseBookLive | DataTable::CoinbasePerpBookLive | DataTable::BinanceBookLive => format!(
                 "CREATE TABLE IF NOT EXISTS {} (\
                     product SYMBOL CAPACITY 256 CACHE INDEX, \
                     side SYMBOL, \
@@ -473,7 +529,7 @@ impl DataTable {
                     ts TIMESTAMP\
                  ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, ticker, trade_id);"
             ),
-            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive => format!(
+            DataTable::CoinbaseTradesLive | DataTable::CoinbasePerpTradesLive | DataTable::BinanceTradesLive => format!(
                 "CREATE TABLE IF NOT EXISTS {} (\
                     product SYMBOL CAPACITY 256 CACHE INDEX, \
                     maker_side SYMBOL, \
@@ -643,6 +699,56 @@ pub struct CoinbaseTradeRow {
     pub source: &'static str,
 }
 
+/// One Binance `bookTicker` update: the best bid and ask after a change.
+#[derive(Debug, Clone)]
+pub struct BinanceTickerRow {
+    pub product: String,
+    pub best_bid: f64,
+    pub best_ask: f64,
+    pub best_bid_qty: f64,
+    pub best_ask_qty: f64,
+    /// Binance's order book update id, shared with the depth stream.
+    pub update_id: i64,
+    /// Designated timestamp too: the stream carries no exchange time.
+    pub received_at_ns: i64,
+    pub source: &'static str,
+}
+
+/// One level of a Binance book snapshot, or one change (see `feeds::binance`).
+#[derive(Debug, Clone)]
+pub struct BinanceBookRow {
+    pub product: String,
+    /// `bid` or `offer`, as in the Coinbase tables.
+    pub side: &'static str,
+    pub kind: BookKind,
+    pub price: f64,
+    /// Absolute size at the level; `0` means the level is gone.
+    pub size: f64,
+    /// Final update id of the depth event (or of the snapshot's book).
+    pub sequence_num: i64,
+    /// Designated timestamp: the depth event's time, in ns.
+    pub ts_ns: i64,
+    pub received_at_ns: i64,
+    pub source: &'static str,
+}
+
+/// One Binance trade.
+#[derive(Debug, Clone)]
+pub struct BinanceTradeRow {
+    pub product: String,
+    /// `bid` or `offer`: the resting order's side.
+    pub maker_side: &'static str,
+    pub trade_id: i64,
+    pub price: f64,
+    pub size: f64,
+    /// Designated timestamp: when the trade happened, in ns.
+    pub ts_ns: i64,
+    /// Binance's event time, in ns.
+    pub sent_at_ns: i64,
+    pub received_at_ns: i64,
+    pub source: &'static str,
+}
+
 /// Anything the ILP writer can persist.
 #[derive(Debug, Clone)]
 pub enum Row {
@@ -653,6 +759,9 @@ pub enum Row {
     CoinbaseBook(CoinbaseBookRow),
     ContractTrade(Box<ContractTradeRow>),
     CoinbaseTrade(Box<CoinbaseTradeRow>),
+    BinanceTicker(BinanceTickerRow),
+    BinanceBook(BinanceBookRow),
+    BinanceTrade(BinanceTradeRow),
 }
 
 impl From<IndexRow> for Row {
@@ -791,6 +900,9 @@ pub struct WalStatus {
 #[derive(Clone)]
 pub struct Questdb {
     pub ilp: mpsc::Sender<Row>,
+    /// Binance rows have a queue and writer of their own, so that a burst
+    /// there never fills the queue the Kalshi and Coinbase rows share.
+    pub binance_ilp: mpsc::Sender<Row>,
     pg_conninfo: String,
 }
 
@@ -799,9 +911,11 @@ impl Questdb {
     /// without DEDUP), then starts the ILP writer thread.
     pub async fn connect(ilp_conf: &str, pg_conninfo: String) -> Result<Self> {
         let (tx, rx) = mpsc::channel(ILP_QUEUE);
-        let db = Self { ilp: tx, pg_conninfo };
+        let (binance_tx, binance_rx) = mpsc::channel(ILP_QUEUE);
+        let db = Self { ilp: tx, binance_ilp: binance_tx, pg_conninfo };
         db.ensure_tables().await?;
-        start_ilp_writer(ilp_conf.to_string(), rx)?;
+        start_ilp_writer("questdb-ilp", ilp_conf.to_string(), rx)?;
+        start_ilp_writer("questdb-ilp-binance", ilp_conf.to_string(), binance_rx)?;
         Ok(db)
     }
 
@@ -1168,6 +1282,9 @@ fn push(buf: &mut Buffer, row: &Row) -> questdb::Result<()> {
         Row::CoinbaseBook(row) => push_coinbase_book(buf, row),
         Row::ContractTrade(row) => push_contract_trade(buf, row),
         Row::CoinbaseTrade(row) => push_coinbase_trade(buf, row),
+        Row::BinanceTicker(row) => push_binance_ticker(buf, row),
+        Row::BinanceBook(row) => push_binance_book(buf, row),
+        Row::BinanceTrade(row) => push_binance_trade(buf, row),
     }
 }
 
@@ -1276,6 +1393,47 @@ fn push_coinbase_trade(buf: &mut Buffer, row: &CoinbaseTradeRow) -> questdb::Res
     buf.at(TimestampNanos::new(row.ts_ns))
 }
 
+fn push_binance_ticker(buf: &mut Buffer, row: &BinanceTickerRow) -> questdb::Result<()> {
+    buf.table(BINANCE_TICKER_TABLE)?
+        .symbol("product", row.product.as_str())?
+        .symbol("source", row.source)?
+        .column_f64("best_bid", row.best_bid)?
+        .column_f64("best_ask", row.best_ask)?
+        .column_f64("best_bid_qty", row.best_bid_qty)?
+        .column_f64("best_ask_qty", row.best_ask_qty)?
+        .column_i64("update_id", row.update_id)?
+        .column_ts("received_at", TimestampMicros::new(row.received_at_ns / 1_000))?;
+    buf.at(TimestampNanos::new(row.received_at_ns))
+}
+
+fn push_binance_book(buf: &mut Buffer, row: &BinanceBookRow) -> questdb::Result<()> {
+    buf.table(BINANCE_BOOK_TABLE)?
+        .symbol("product", row.product.as_str())?
+        .symbol("side", row.side)?
+        .symbol("kind", row.kind.as_str())?
+        .symbol("source", row.source)?
+        .column_f64("price", row.price)?
+        .column_f64("size", row.size)?
+        .column_i64("sequence_num", row.sequence_num)?
+        .column_ts("received_at", TimestampMicros::new(row.received_at_ns / 1_000))?;
+    buf.at(TimestampNanos::new(row.ts_ns))
+}
+
+fn push_binance_trade(buf: &mut Buffer, row: &BinanceTradeRow) -> questdb::Result<()> {
+    buf.table(BINANCE_TRADES_TABLE)?
+        .symbol("product", row.product.as_str())?
+        .symbol("maker_side", row.maker_side)?
+        .symbol("kind", "update")?
+        .symbol("source", row.source)?
+        .column_i64("trade_id", row.trade_id)?
+        .column_f64("price", row.price)?
+        .column_f64("size", row.size)?
+        .column_i64("sequence_num", row.trade_id)?
+        .column_ts("sent_at", TimestampMicros::new(row.sent_at_ns / 1_000))?
+        .column_ts("received_at", TimestampMicros::new(row.received_at_ns / 1_000))?;
+    buf.at(TimestampNanos::new(row.ts_ns))
+}
+
 fn push_index(buf: &mut Buffer, row: &IndexRow) -> questdb::Result<()> {
     // Symbols must precede regular columns in a row.
     let b = buf
@@ -1317,11 +1475,11 @@ fn collect_batch(rx: &mut mpsc::Receiver<Row>, first: Row, deadline: Instant) ->
 /// `ILP_BATCH` rows are queued) and writes the lot in one flush, so live
 /// traffic lands within half a second and QuestDB gets a couple of commits
 /// per second rather than one per row.
-fn start_ilp_writer(conf: String, mut rx: mpsc::Receiver<Row>) -> Result<()> {
+fn start_ilp_writer(name: &'static str, conf: String, mut rx: mpsc::Receiver<Row>) -> Result<()> {
     let mut sender = Sender::from_conf(&conf).context("QUESTDB_ILP_CONF")?;
     let mut buf = sender.new_buffer();
     std::thread::Builder::new()
-        .name("questdb-ilp".into())
+        .name(name.into())
         .spawn(move || {
             while let Some(first) = rx.blocking_recv() {
                 let started = Instant::now();
@@ -1345,7 +1503,7 @@ fn start_ilp_writer(conf: String, mut rx: mpsc::Receiver<Row>) -> Result<()> {
                     }
                 }
             }
-            tracing::info!("ilp writer exiting");
+            tracing::info!(name, "ilp writer exiting");
         })
         .context("spawning ilp writer thread")?;
     Ok(())
@@ -1604,6 +1762,10 @@ mod tests {
         assert_eq!(DataTable::parse("index_values_live"), Some(DataTable::IndexValuesLive));
         assert_eq!(DataTable::parse("trades"), Some(DataTable::ContractTradesLive));
         assert_eq!(DataTable::parse("perp-trades"), Some(DataTable::CoinbasePerpTradesLive));
+        assert_eq!(DataTable::parse("binance-book"), Some(DataTable::BinanceBookLive));
+        assert_eq!(DataTable::parse("binance_ticker_live"), Some(DataTable::BinanceTickerLive));
+        assert_eq!(DataTable::BinanceTradesLive.key_source(), KeySource::BinanceSymbol);
+        assert_eq!(DataTable::BinanceTradesLive.key_column(), "product");
         assert_eq!(DataTable::parse("orders"), None);
         assert_eq!(DataTable::parse(""), None);
         assert_eq!(DataTable::IndexValuesLive.key_column(), "index_id");
