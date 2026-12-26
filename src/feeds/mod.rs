@@ -1,8 +1,9 @@
 //! Registry of background feed tasks: one Kalshi session per market document,
 //! a Coinbase session each for the spot product and the perpetual future a
-//! market names, and a task that keeps the market's QuestDB summary cache
+//! market names, a Binance session for its spot symbol there, and a task that keeps the market's QuestDB summary cache
 //! fresh.
 
+pub mod binance;
 pub mod coinbase;
 pub mod summary;
 pub mod task;
@@ -18,7 +19,7 @@ use tokio::task::JoinHandle;
 use crate::db::questdb::CoinbaseMarket;
 use crate::kalshi::book::OrderBook;
 use crate::kalshi::client::OpenMarket;
-use crate::model::market::{Market, valid_coinbase_perp_product, valid_coinbase_product};
+use crate::model::market::{Market, valid_binance_symbol, valid_coinbase_perp_product, valid_coinbase_product};
 use crate::state::AppState;
 use summary::SummarySnapshot;
 
@@ -53,6 +54,8 @@ pub struct FeedStatus {
     pub coinbase: Option<CoinbaseFeedStatus>,
     /// `None` for a market without a `coinbase_perp_product`.
     pub coinbase_perp: Option<CoinbaseFeedStatus>,
+    /// `None` for a market without a `binance_symbol`.
+    pub binance: Option<BinanceFeedStatus>,
 }
 
 impl FeedStatus {
@@ -76,6 +79,31 @@ pub struct CoinbaseFeedStatus {
     pub trades: u64,
     pub dropped_rows: u64,
     pub last_price: Option<f64>,
+    pub last_msg_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+/// Counters reach it once a second, not per frame (see `binance::Counts`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BinanceFeedStatus {
+    pub symbol: String,
+    pub connected: bool,
+    /// The local book is built and its band is being stored.
+    pub synced: bool,
+    pub reconnects: u32,
+    /// `bookTicker` frames.
+    pub ticker_msgs: u64,
+    /// Depth events, one per 100 ms.
+    pub book_msgs: u64,
+    pub trades: u64,
+    /// Trade ids skipped: trades made while disconnected.
+    pub trade_gaps: u64,
+    /// Times the stored band was written whole (see `binance::book`).
+    pub snapshots: u64,
+    pub book_rows: u64,
+    /// Rows not written because the Binance QuestDB queue was full.
+    pub dropped_rows: u64,
+    pub last_mid: Option<f64>,
     pub last_msg_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -110,13 +138,14 @@ pub struct FeedHandle {
     task: JoinHandle<()>,
     coinbase_task: Option<JoinHandle<()>>,
     coinbase_perp_task: Option<JoinHandle<()>>,
+    binance_task: Option<JoinHandle<()>>,
     summary_task: JoinHandle<()>,
 }
 
 impl Drop for FeedHandle {
     fn drop(&mut self) {
         self.task.abort();
-        for task in [&self.coinbase_task, &self.coinbase_perp_task].into_iter().flatten() {
+        for task in [&self.coinbase_task, &self.coinbase_perp_task, &self.binance_task].into_iter().flatten() {
             task.abort();
         }
         self.summary_task.abort();
@@ -159,13 +188,14 @@ impl FeedRegistry {
         let checked = |field: &str, product: &Option<String>, valid: fn(&str) -> bool| match product {
             Some(p) if valid(p) => Some(p.clone()),
             Some(p) => {
-                tracing::warn!(%tag, product = %p, "{field} is not a valid product id; no coinbase feed for it");
+                tracing::warn!(%tag, product = %p, "{field} is not a valid product id; no feed for it");
                 None
             }
             None => None,
         };
         let product = checked("coinbase_product", &market.coinbase_product, valid_coinbase_product);
         let perp = checked("coinbase_perp_product", &market.coinbase_perp_product, valid_coinbase_perp_product);
+        let symbol = checked("binance_symbol", &market.binance_symbol, valid_binance_symbol);
         let cb_status = |p: &String| CoinbaseFeedStatus { product: p.clone(), ..Default::default() };
         let (ticker_tx, _) = broadcast::channel(TICKER_CAPACITY);
         let (orderbook_tx, _) = broadcast::channel(ORDERBOOK_CAPACITY);
@@ -173,6 +203,7 @@ impl FeedRegistry {
         let status = FeedStatus {
             coinbase: product.as_ref().map(cb_status),
             coinbase_perp: perp.as_ref().map(cb_status),
+            binance: symbol.as_ref().map(|s| BinanceFeedStatus { symbol: s.clone(), ..Default::default() }),
             ..Default::default()
         };
         let shared = Arc::new(FeedShared {
@@ -189,8 +220,9 @@ impl FeedRegistry {
         let coinbase = |p, m| tokio::spawn(coinbase::run_coinbase_feed(state.clone(), shared.clone(), p, m));
         let coinbase_task = product.map(|p| coinbase(p, CoinbaseMarket::Spot));
         let coinbase_perp_task = perp.map(|p| coinbase(p, CoinbaseMarket::Perp));
+        let binance_task = symbol.map(|s| tokio::spawn(binance::run_binance_feed(state.clone(), shared.clone(), s)));
         let summary_task = tokio::spawn(summary::run_summary_refresh(state.clone(), shared.clone()));
-        map.insert(tag, FeedHandle { shared, task, coinbase_task, coinbase_perp_task, summary_task });
+        map.insert(tag, FeedHandle { shared, task, coinbase_task, coinbase_perp_task, binance_task, summary_task });
         true
     }
 

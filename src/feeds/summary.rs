@@ -40,8 +40,8 @@ const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 static REFRESH_SLOT: Semaphore = Semaphore::const_new(1);
 
 /// What QuestDB holds for one market. `None` fields: the market names no
-/// `coinbase_product` (`coinbase_*`) or no `coinbase_perp_product`
-/// (`coinbase_perp_*`).
+/// `coinbase_product` (`coinbase_*`), no `coinbase_perp_product`
+/// (`coinbase_perp_*`) or no `binance_symbol` (`binance_*`).
 #[derive(Debug, Clone, Serialize)]
 pub struct QuestdbSummary {
     pub live: TableSummary,
@@ -54,6 +54,9 @@ pub struct QuestdbSummary {
     pub coinbase_perp_ticker: Option<TableSummary>,
     pub coinbase_perp_book: Option<TableSummary>,
     pub coinbase_perp_trades: Option<TableSummary>,
+    pub binance_ticker: Option<TableSummary>,
+    pub binance_book: Option<TableSummary>,
+    pub binance_trades: Option<TableSummary>,
 }
 
 /// The cached summaries plus how fresh they are.
@@ -88,6 +91,11 @@ fn summary_keys(market: &Market) -> Vec<SummaryKey<'_>> {
         keys.push(SummaryKey { table: DataTable::CoinbasePerpBookLive, key: perp });
         keys.push(SummaryKey { table: DataTable::CoinbasePerpTradesLive, key: perp });
     }
+    if let Some(symbol) = market.binance_symbol.as_deref() {
+        keys.push(SummaryKey { table: DataTable::BinanceTickerLive, key: symbol });
+        keys.push(SummaryKey { table: DataTable::BinanceBookLive, key: symbol });
+        keys.push(SummaryKey { table: DataTable::BinanceTradesLive, key: symbol });
+    }
     keys
 }
 
@@ -104,6 +112,7 @@ async fn collect(
     let mut next = || it.next().unwrap_or_default();
     let has_product = market.coinbase_product.is_some();
     let has_perp = market.coinbase_perp_product.is_some();
+    let has_binance = market.binance_symbol.is_some();
     Ok(QuestdbSummary {
         live: next(),
         contract_ticker: next(),
@@ -115,6 +124,9 @@ async fn collect(
         coinbase_perp_ticker: has_perp.then(&mut next),
         coinbase_perp_book: has_perp.then(&mut next),
         coinbase_perp_trades: has_perp.then(&mut next),
+        binance_ticker: has_binance.then(&mut next),
+        binance_book: has_binance.then(&mut next),
+        binance_trades: has_binance.then(&mut next),
     })
 }
 
@@ -176,6 +188,7 @@ mod tests {
             index_id: "BRTI".into(),
             coinbase_product: product.map(str::to_string),
             coinbase_perp_product: perp.map(str::to_string),
+            binance_symbol: None,
             title: "BTC 15m".into(),
             kalshi: KalshiInfo {
                 env: KalshiEnv::Prod,
@@ -210,6 +223,9 @@ mod tests {
             coinbase_perp_ticker: None,
             coinbase_perp_book: None,
             coinbase_perp_trades: None,
+            binance_ticker: None,
+            binance_book: None,
+            binance_trades: None,
         };
         let v = serde_json::to_value(SummarySnapshot { tables: Some(tables), ..Default::default() }).unwrap();
         let book = &v["tables"]["contract_book"];
@@ -243,6 +259,19 @@ mod tests {
             (keys[5].table, keys[5].table.key_column(), keys[5].key),
             (DataTable::CoinbaseBookLive, "product", "BTC-USD")
         );
+    }
+
+    #[test]
+    fn binance_keys_come_last() {
+        let mut m = market(Some("BTC-USD"), None);
+        m.binance_symbol = Some("BTCUSDT".into());
+        let keys = summary_keys(&m);
+        assert_eq!(keys.len(), 10);
+        assert_eq!(
+            (keys[7].table, keys[8].table, keys[9].table),
+            (DataTable::BinanceTickerLive, DataTable::BinanceBookLive, DataTable::BinanceTradesLive)
+        );
+        assert!(keys[7..].iter().all(|k| k.key == "BTCUSDT" && k.table.key_column() == "product"));
     }
 
     #[test]

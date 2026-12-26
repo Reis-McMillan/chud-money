@@ -3,12 +3,14 @@
 //! Stores tracked markets in MongoDB, streams each market's CF Benchmarks
 //! index, Kalshi ticker, trades and orderbooks (plus the Coinbase ticker,
 //! trades and level2 book of the spot product and perpetual future the market
-//! names, if any) over per-market feed tasks,
+//! names, if any, and the public book ticker, depth and trades of its Binance
+//! spot symbol) over per-market feed tasks,
 //! writes them to QuestDB, and exposes REST + websocket proxy endpoints.
 //!
 //! Configuration is read from the environment (see `.env.example`).
 
 mod archive;
+mod binance;
 mod coinbase;
 mod config;
 mod controllers;

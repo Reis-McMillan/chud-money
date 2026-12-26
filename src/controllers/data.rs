@@ -238,6 +238,10 @@ pub fn market_key(market: &Market, table: DataTable) -> Result<String, AppError>
             .coinbase_perp_product
             .clone()
             .ok_or_else(|| AppError::BadRequest(format!("market '{tag}' has no coinbase_perp_product")))?,
+        KeySource::BinanceSymbol => market
+            .binance_symbol
+            .clone()
+            .ok_or_else(|| AppError::BadRequest(format!("market '{tag}' has no binance_symbol")))?,
     })
 }
 
