@@ -13,7 +13,8 @@ pub const CHANNEL_TICKER: &str = "ticker";
 pub const CHANNEL_TRADE: &str = "trade";
 
 /// Envelope shared by every server message. Command replies (`subscribed`,
-/// `ok`, `error`) echo the client's `id`; data frames carry `sid` and `seq`.
+/// `ok`, `error`) echo the client's `id`; data frames carry `sid` and `seq`,
+/// and so does the `ok` reply to an `update_subscription`.
 #[derive(Debug, Deserialize)]
 pub struct Envelope {
     #[serde(rename = "type")]

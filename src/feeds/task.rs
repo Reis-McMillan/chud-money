@@ -82,6 +82,26 @@ impl Session {
     fn market_sids(&self) -> Vec<u64> {
         [self.orderbook_sid, self.ticker_sid, self.trades_sid].into_iter().flatten().collect()
     }
+
+    /// Record a data frame's `seq`. Returns the number that was expected
+    /// instead if the frame does not directly follow the last one on its
+    /// subscription.
+    fn advance_seq(&mut self, sid: Option<u64>, seq: u64) -> Option<u64> {
+        let last = self.last_seq.insert(sid?, seq)?;
+        (seq != last + 1).then_some(last + 1)
+    }
+
+    /// Record the `seq` of an `ok` reply. Kalshi numbers the reply to an
+    /// `update_subscription` in that subscription's sequence, so the next
+    /// data frame follows it, not the data frame before it. Replies to other
+    /// commands carry no `sid` or `seq`.
+    fn ack_seq(&mut self, sid: Option<u64>, seq: u64) {
+        if let Some(sid) = sid
+            && seq != 0
+        {
+            self.last_seq.insert(sid, seq);
+        }
+    }
 }
 
 pub async fn run_feed(state: AppState, shared: Arc<FeedShared>) {
@@ -338,11 +358,8 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
         "trade" => {
             let now_ms = Utc::now().timestamp_millis();
             // Unlike a book, the trades after a hole are still good.
-            if let Some(sid) = env.sid
-                && let Some(last) = session.last_seq.insert(sid, env.seq)
-                && env.seq != last + 1
-            {
-                tracing::warn!(%tag, sid, expected = last + 1, got = env.seq, "trade seq gap");
+            if let Some(expected) = session.advance_seq(env.sid, env.seq) {
+                tracing::warn!(%tag, sid = env.sid, expected, got = env.seq, "trade seq gap");
                 shared.status.write().await.trade_gaps += 1;
             }
             let msg: TradeMsg = match serde_json::from_value(env.msg) {
@@ -383,11 +400,9 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
         "orderbook_snapshot" | "orderbook_delta" => {
             // Kalshi numbers each subscription's frames; a hole means the
             // cached and stored books are wrong, so start over.
-            if let Some(sid) = env.sid
-                && let Some(last) = session.last_seq.insert(sid, env.seq)
-                && env.seq != last + 1
-            {
-                anyhow::bail!("orderbook seq gap on sid {sid}: expected {}, got {}", last + 1, env.seq);
+            if let Some(expected) = session.advance_seq(env.sid, env.seq) {
+                let sid = env.sid.unwrap_or_default();
+                anyhow::bail!("orderbook seq gap on sid {sid}: expected {expected}, got {}", env.seq);
             }
             let is_snapshot = env.typ == "orderbook_snapshot";
             let now_ms = Utc::now().timestamp_millis();
@@ -462,9 +477,47 @@ async fn handle_text(state: &AppState, shared: &Arc<FeedShared>, text: &str, ses
                 Err(_) => tracing::info!(%tag, %text, "subscribed"),
             }
         }
-        "ok" => tracing::debug!(%tag, %text, "command ok"),
+        "ok" => {
+            session.ack_seq(env.sid, env.seq);
+            tracing::info!(%tag, id = env.id, sid = env.sid, seq = env.seq, "command ok");
+        }
         "error" => tracing::error!(%tag, %text, "kalshi ws error"),
         other => tracing::debug!(%tag, typ = other, "ignored frame"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_reply_takes_a_seq() {
+        let mut session = Session::default();
+        assert_eq!(session.advance_seq(Some(2), 220), None);
+        assert_eq!(session.advance_seq(Some(2), 221), None);
+
+        // The reply to `update_subscription`, as Kalshi documents it.
+        let ok: Envelope = serde_json::from_str(
+            r#"{"id":123,"sid":2,"seq":222,"type":"ok","msg":{"market_tickers":["MARKET-1","MARKET-2"]}}"#,
+        )
+        .unwrap();
+        session.ack_seq(ok.sid, ok.seq);
+        assert_eq!(session.advance_seq(Some(2), 223), None);
+
+        // A real hole is still reported, and other subscriptions are unaffected.
+        assert_eq!(session.advance_seq(Some(2), 225), Some(224));
+        assert_eq!(session.advance_seq(Some(4), 7), None);
+        assert_eq!(session.advance_seq(Some(4), 8), None);
+    }
+
+    #[test]
+    fn reply_without_seq_is_ignored() {
+        let mut session = Session::default();
+        assert_eq!(session.advance_seq(Some(2), 10), None);
+        let ok: Envelope = serde_json::from_str(r#"{"id":5,"type":"ok"}"#).unwrap();
+        session.ack_seq(ok.sid, ok.seq);
+        session.ack_seq(Some(2), 0);
+        assert_eq!(session.advance_seq(Some(2), 11), None);
+    }
 }
